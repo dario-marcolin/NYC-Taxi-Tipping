@@ -60,3 +60,23 @@ We use 2024 because congestion pricing (from 5 January 2025) changes trip prices
 | `service_zone` | Yellow Zone, Boro Zone, Airports, EWR |
 
 Zones 264 and 265 mean "unknown" and have no polygon in the map.
+
+## Features (Phase 5)
+```bash
+uv run python -m nyc_taxi_tipping.features
+```
+Needs `trips_clean.parquet` and `zone_census.csv`. Writes `data/processed/trips_features.parquet`.
+
+| Group | Columns |
+|---|---|
+| Not inputs (target, split, joins) | `tpep_pickup_datetime`, `month`, `split`, `PULocationID`, `DOLocationID`, `tip_pct`, `tip_choice` |
+| Time (from pickup time) | `hour`, `hour_sin`, `hour_cos`, `day_of_week`, `weekend`, `night` (22h-6h), `holiday` (US federal), `rush_hour` (working days 7-10h and 16-19h) |
+| Trip | `trip_distance`, `duration_min`, `speed_mph`, `fare_per_mile`, `passenger_count`, `passenger_missing` |
+| Price | `fare_amount`, `tolls_paid`, `airport_fee`, `congestion_surcharge`, `round_fare` (whole dollars) |
+| Payment screen | `vendor_id` |
+| Location | `pu_borough`, `do_borough`, `airport_trip`, `manhattan_to_manhattan` |
+| Census (`pu_` and `do_`) | `median_household_income`, `population_density`, `median_age`, `renter_share`, `degree_share`, `median_rent`, `public_transport_share`, `no_residents` |
+
+Census values are left empty for zones with under 500 residents or no census coverage
+(`no_residents = 1`); a few other zones may lack an estimate. Impute inside the model Pipeline.
+`PULocationID` and `DOLocationID` are inputs only as dummies in feature set C.
