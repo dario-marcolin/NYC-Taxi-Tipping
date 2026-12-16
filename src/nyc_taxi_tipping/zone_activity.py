@@ -6,10 +6,17 @@ of the zone's pickups that falls in each of the 168 hours of the week.
 Step B: run a PCA on the profile and keep a few component scores per
 zone, to describe how each zone is used over the week with few numbers.
 
+Step C: add_activity_scores() gives the scores back to the trips, once
+for the pickup zone (pu_) and once for the dropoff zone (do_). If the
+Phase 5 file trips_features.parquet exists, main() also writes
+trips_features_activity.parquet: all Phase 5 features plus the scores,
+the table the models will use (features.py does not change).
+
 Usage:
     uv run python -m nyc_taxi_tipping.zone_activity
 """
 
+import numpy as np
 import pandas as pd
 from sklearn.decomposition import PCA
 
@@ -32,11 +39,35 @@ HOURS_IN_WEEK = 7 * 24
 
 # Zones with fewer pickups than this have a noisy profile:
 # they are kept in the table but flagged, and left out of the PCA.
-MIN_TRIPS = 100
+# 1000 instead of the 100 of the plan: with 100 about 29% of the variance
+# is sampling noise and only 2 components are stable between September
+# and October; with 1000 noise drops to ~8%, 3 components are stable,
+# and the excluded zones hold less than 1% of all trips.
+# (See section 2 of notebooks/07_activity_pca.ipynb.)
+MIN_TRIPS = 1000
 
-# Components kept after the PCA. Provisional: to be confirmed with the
-# scree plot and the component curves in notebooks/07_activity_pca.ipynb.
-N_COMPONENTS = 5
+# Components kept after the PCA: the ones that are stable between the
+# two months and can be given a meaning (see the notebook).
+N_COMPONENTS = 3
+
+# Names of the components, read from the curves, the extreme zones and
+# the maps in the notebook:
+#   PC1 nightlife:    many pickups on Friday and Saturday night
+#                     (Williamsburg, Lower East Side, East Village)
+#   PC2 home_vs_work: positive = pickups on weekday mornings (people
+#                     leaving home), negative = weekday evenings
+#                     (people leaving work: Midtown, Financial District)
+#   PC3 late_night:   positive = pickups at 2-4h on weekend nights,
+#                     negative = around midnight and late evening
+COMPONENT_NAMES = ["nightlife", "home_vs_work", "late_night"]
+
+# The sign of a PCA component is arbitrary (v and -v are equally good).
+# To keep the names above true, each component is flipped if needed so
+# that a reference zone has the expected sign:
+#   PC1 positive for Williamsburg (North Side)   -> zone 255
+#   PC2 negative for Midtown Center              -> zone 161
+#   PC3 positive for East Williamsburg           -> zone 80
+SIGN_ANCHORS = [(255, +1), (161, -1), (80, +1)]
 
 
 def load_pickups(month):
@@ -189,13 +220,54 @@ def fit_pca(profile, n_components=N_COMPONENTS):
     pca = PCA(n_components=n_components)
     pca.fit(kept[share_cols])
 
+    align_signs(pca, profile)
+
     return pca
 
 
-def component_names(pca):
-    """pc1, pc2, ... (renamed once the group agrees on the meanings)."""
+def align_signs(pca, profile):
+    """Flip components so that each reference zone in SIGN_ANCHORS has
+    the expected sign (see the comment above SIGN_ANCHORS).
 
-    return [f"pc{k + 1}" for k in range(pca.n_components_)]
+    Flipping a component (loadings * -1) also flips all its scores;
+    the fit is exactly the same, only the direction we read changes.
+    """
+
+    share_cols = get_share_columns(profile)
+
+    for k, (zone_id, expected_sign) in enumerate(SIGN_ANCHORS):
+        if k >= pca.n_components_:
+            break
+
+        zone = profile.loc[profile["LocationID"] == zone_id]
+
+        # Skip if the reference zone was not used in the PCA
+        if zone.empty or zone["low_activity"].iloc[0]:
+            continue
+
+        centred = zone[share_cols].to_numpy().ravel() - pca.mean_
+        score = centred @ pca.components_[k]
+
+        if np.sign(score) != expected_sign:
+            pca.components_[k] *= -1
+
+
+def component_names(pca):
+    """Column names: PC1_nightlife, PC2_home_vs_work, ...
+
+    Components beyond the named ones (e.g. when all components are
+    kept for the scree plot) are called just PC4, PC5, ...
+    """
+
+    names = []
+
+    for k in range(pca.n_components_):
+        if k < len(COMPONENT_NAMES):
+            names.append(f"PC{k + 1}_{COMPONENT_NAMES[k]}")
+        else:
+            names.append(f"PC{k + 1}")
+
+    return names
 
 
 def get_loadings(pca, profile):
@@ -256,8 +328,55 @@ def print_variance(pca):
 
     print("\n  Explained variance:")
     for _, row in table.iterrows():
-        print(f"    {row['component']}: {row['explained_pct']:5.1f}%"
+        print(f"    {row['component']:<20} {row['explained_pct']:5.1f}%"
               f"  (cumulative {row['cumulative_pct']:5.1f}%)")
+
+
+# ---------------------------------------------------------------------
+# Step C: give the scores back to the trips
+# ---------------------------------------------------------------------
+
+def load_scores():
+    """Read the scores table written by step B."""
+
+    return pd.read_csv(
+        PROCESSED_DIR / "zone_activity_scores.csv",
+        dtype={"low_activity": bool},
+    )
+
+
+def add_activity_scores(trips, scores):
+    """Add the activity scores of the pickup and dropoff zones.
+
+    Works on any table with PULocationID and DOLocationID (for example
+    trips_features.parquet). For each component two columns are added,
+    e.g. pu_PC1_nightlife and do_PC1_nightlife. Low-activity zones
+    already have score 0 in the scores table.
+    """
+
+    score_cols = [col for col in scores.columns if col.startswith("PC")]
+    zone_scores = scores.set_index("LocationID")[score_cols]
+
+    parts = [trips]
+
+    for prefix, zone_col in [("pu", "PULocationID"), ("do", "DOLocationID")]:
+        part = zone_scores.reindex(trips[zone_col]).add_prefix(f"{prefix}_")
+        part.index = trips.index
+        parts.append(part)
+
+    result = pd.concat(parts, axis=1)
+
+    # Every known zone (1-263) has a score, so nothing should be missing
+    new_cols = [col for col in result.columns
+                if col.startswith(("pu_PC", "do_PC"))]
+    missing = result[new_cols].isna().sum()
+
+    if missing.any():
+        raise ValueError(
+            f"Trips with a zone that has no score:\n{missing[missing > 0]}"
+        )
+
+    return result
 
 
 def main():
@@ -311,7 +430,41 @@ def main():
     )
 
     print("\nZone activity scores completed!")
-    print(f"Files saved to: {PROCESSED_DIR}")
+
+    # Step C: scores joined to the Phase 5 features
+    features_path = PROCESSED_DIR / "trips_features.parquet"
+
+    if not features_path.exists():
+        print("\ntrips_features.parquet not found: run features.py first,"
+              " then this script again to build the joined table.")
+    else:
+        save_trips_with_scores(features_path, scores)
+
+    print(f"\nFiles saved to: {PROCESSED_DIR}")
+
+
+def save_trips_with_scores(features_path, scores):
+    """Write the Phase 5 features plus the activity scores.
+
+    Two files: the full table (parquet, for the models) and the first
+    1,000 trips as CSV, to open in a spreadsheet and look at the columns.
+    """
+
+    features = pd.read_parquet(features_path)
+    trips = add_activity_scores(features, scores)
+
+    trips.to_parquet(
+        PROCESSED_DIR / "trips_features_activity.parquet",
+        index=False,
+    )
+
+    trips.head(1000).to_csv(
+        PROCESSED_DIR / "trips_features_activity_sample.csv",
+        index=False,
+    )
+
+    print(f"\nTrips with activity scores: {len(trips):,} rows,"
+          f" {trips.shape[1]} columns")
 
 
 if __name__ == "__main__":
